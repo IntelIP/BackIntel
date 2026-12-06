@@ -129,7 +129,7 @@ A successful run writes:
 
 ```text
 data/output/retail-report/
-├── run.json                  # completion, transcript, usage and runtime identity
+├── run.json                  # completion, transcript, usage, runtime identity and trace link
 └── artifacts/report/
     ├── report.html           # findings, tables, evidence and caveats
     ├── report.json           # retained report specification
@@ -138,6 +138,8 @@ data/output/retail-report/
     ├── charts/*.{html,png,svg}
     └── manifest.json         # delivered-file inventory and hashes
 ```
+
+The `trace` field in `run.json` and `dashboard review` output contains the LangSmith link when available, while business reports and dashboards omit trace IDs and links.
 
 Use a **new output directory** for every run. A valid refusal explains the missing inputs;
 it does not export a substitute report. A failed or unfinished analysis is not a successful

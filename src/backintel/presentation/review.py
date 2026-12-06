@@ -124,7 +124,20 @@ def parse_response(value, schema):
 
 def review_dashboard(directory: Path, output: Path, **kwargs) -> dict:
     """Synchronous CLI entry point; async callers await review_dashboard_async directly."""
-    return asyncio.run(review_dashboard_async(directory, output, **kwargs))
+    from langsmith import uuid7
+
+    from backintel.tracing import trace_link_async
+
+    async def traced_review():
+        async with trace(
+            "backintel-dashboard-review", run_type="chain", run_id=uuid7(), parent="ignore"
+        ) as run:
+            result = await review_dashboard_async(directory, output, **kwargs)
+            run.end(outputs={"status": result["status"]})
+            result["trace"] = await trace_link_async(run)
+            return result
+
+    return asyncio.run(traced_review())
 
 
 async def review_dashboard_async(
