@@ -369,8 +369,11 @@ async def run_analysis(
     `scripted` identifies offline integration runs; they never establish model capability.
     The caller owns closing the Store. CLI callers supply a finite inference budget.
     """
+    import langsmith
+
     from backintel.artifacts import verify_bundle
     from backintel.bench.run import git_sha, source_version
+    from backintel.tracing import cancelled_trace_link, trace_link_async
 
     if not scripted and budget is None:
         raise ValueError("Live analysis requires an explicit finite inference budget.")
@@ -414,112 +417,137 @@ async def run_analysis(
         profile=profile,
         timeout_s=timeout_s,
     )
-    try:
-        with sandbox:
-            graph = build_analysis_agent(
-                model,
-                store,
-                sandbox,
-                identity,
-                rendered,
-                max_model_calls=max_model_calls,
-                max_tool_calls=max_tool_calls,
-            )
-            async with asyncio.timeout(max(0, timeout_s - (time.monotonic() - started))):
-                async for update in graph.astream(
-                    {"messages": [{"role": "user", "content": brief.model_dump_json()}]},
-                    config={
-                        "callbacks": [usage],
-                        # Middleware introduces graph steps; the explicit model/tool
-                        # limits enforce workload admission, not this framework fuse.
-                        "recursion_limit": 12 * max_model_calls + 50,
-                        "metadata": {
-                            "backintel_run_id": identity["run_id"],
-                            "model": model_id,
-                            "source_version": identity["candidate"],
-                            "scripted": scripted,
-                            "billing_mode": record["billing_mode"],
-                        },
-                    },
-                    stream_mode="values",
-                ):
-                    state = update
-            completion = AnalysisCompletion.model_validate(state.get("structured_response"))
-            record["completion"] = completion.model_dump()
-            if completion.status == "completed":
-                if not rendered:
-                    raise ValueError("The specialist claimed completion without a successful render_report.")
-                record["render_spec_sha256"] = rendered["spec_sha256"]
-                record["reproduction"] = rendered["reproduction"]
-            else:
-                record["status"] = "cannot_answer"
-            record["resources"] = sandbox.resource_usage()
-        if completion.status == "completed":
-            # The agent has a shell and can forge checksums/HTML. Publish only a clean
-            # deterministic render of the host-retained spec, without source credentials
-            # or agent-controlled files. Never serve arbitrary shell output as trusted HTML.
-            remaining = int(timeout_s - (time.monotonic() - started))
-            if remaining < 1:
-                raise TimeoutError("Whole-run deadline reached before final artifact rendering.")
-            with AnalysisSandbox(profile=profile, timeout_s=min(remaining, 180)) as publisher:
-                saved = publisher.write_file("/workspace/spec.json", json.dumps(rendered["spec"]))
-                if saved.exit_code:
-                    raise ValueError("Could not stage the report for publication.")
-                result = publisher.run_python(
-                    "import json\nfrom backintel.artifacts import render_report, verify_bundle\n"
-                    "render_report(json.load(open('/workspace/spec.json')), '/artifacts/report')\n"
-                    "verify_bundle('/artifacts/report')\nprint('bundle verified')"
+    with langsmith.trace(
+        "backintel-analysis",
+        run_type="chain",
+        run_id=langsmith.uuid7(),
+        parent="ignore",
+        inputs={"brief": brief.model_dump()},
+        metadata={
+            "backintel_run_id": run_id,
+            "model": model_id,
+            "scripted": scripted,
+            "billing_mode": record["billing_mode"],
+        },
+    ) as root:
+        try:
+            with sandbox:
+                graph = build_analysis_agent(
+                    model,
+                    store,
+                    sandbox,
+                    identity,
+                    rendered,
+                    max_model_calls=max_model_calls,
+                    max_tool_calls=max_tool_calls,
                 )
-                if result.exit_code:
-                    raise ValueError(f"Final rendering failed: {result.stderr[:1000]}")
-                publisher.export_artifacts(output / "artifacts")
-                record["render_resources"] = publisher.resource_usage()
-            record["artifacts"] = verify_bundle(output / "artifacts" / "report")
-            from backintel.presentation.dashboard import generate_dashboard_async
-
-            record["dashboard"] = await generate_dashboard_async(
-                rendered["spec"], output / "dashboard", deadline=started + timeout_s
-            )
-            if dashboard_reviewer is not None:
-                from backintel.presentation.review import review_dashboard_async
-
-                try:
-                    record["dashboard_review"] = await review_dashboard_async(
-                        output / "dashboard",
-                        output / "dashboard-review",
-                        brief=brief.model_dump_json(),
-                        reviewer=dashboard_reviewer,
-                        reviser=model,
-                        reviewer_id=dashboard_reviewer_id,
-                        reviser_id=model_id,
-                        timeout_s=timeout_s - (time.monotonic() - started),
+                async with asyncio.timeout(max(0, timeout_s - (time.monotonic() - started))):
+                    async for update in graph.astream(
+                        {"messages": [{"role": "user", "content": brief.model_dump_json()}]},
+                        config={
+                            "callbacks": [usage],
+                            # Middleware introduces graph steps; the explicit model/tool
+                            # limits enforce workload admission, not this framework fuse.
+                            "recursion_limit": 12 * max_model_calls + 50,
+                            "metadata": {
+                                "backintel_run_id": identity["run_id"],
+                                "model": model_id,
+                                "source_version": identity["candidate"],
+                                "scripted": scripted,
+                                "billing_mode": record["billing_mode"],
+                            },
+                        },
+                        stream_mode="values",
+                    ):
+                        state = update
+                completion = AnalysisCompletion.model_validate(state.get("structured_response"))
+                record["completion"] = completion.model_dump()
+                if completion.status == "completed":
+                    if not rendered:
+                        raise ValueError(
+                            "The specialist claimed completion without a successful render_report."
+                        )
+                    record["render_spec_sha256"] = rendered["spec_sha256"]
+                    record["reproduction"] = rendered["reproduction"]
+                else:
+                    record["status"] = "cannot_answer"
+                record["resources"] = sandbox.resource_usage()
+            if completion.status == "completed":
+                # The agent has a shell and can forge checksums/HTML. Publish only a clean
+                # deterministic render of the host-retained spec, without source credentials
+                # or agent-controlled files. Never serve arbitrary shell output as trusted HTML.
+                remaining = int(timeout_s - (time.monotonic() - started))
+                if remaining < 1:
+                    raise TimeoutError("Whole-run deadline reached before final artifact rendering.")
+                with AnalysisSandbox(profile=profile, timeout_s=min(remaining, 180)) as publisher:
+                    saved = publisher.write_file("/workspace/spec.json", json.dumps(rendered["spec"]))
+                    if saved.exit_code:
+                        raise ValueError("Could not stage the report for publication.")
+                    result = publisher.run_python(
+                        "import json\nfrom backintel.artifacts import render_report, verify_bundle\n"
+                        "render_report(json.load(open('/workspace/spec.json')), '/artifacts/report')\n"
+                        "verify_bundle('/artifacts/report')\nprint('bundle verified')"
                     )
-                except Exception as error:
-                    # Optional presentation assessment is separate from analytical completion.
-                    record["dashboard_review"] = {
-                        "status": "timed_out" if isinstance(error, TimeoutError) else "review_error",
-                        "ready": False,
-                        "selected": None,
-                        "error_type": type(error).__name__,
-                        "error": "Dashboard review unavailable; analytical delivery remains complete.",
-                    }
-                record["dashboard"]["ready"] = record["dashboard_review"]["ready"]
-                record["dashboard"]["reviewed_path"] = record["dashboard_review"]["selected"]
-            record["status"] = "completed"
-    except asyncio.CancelledError:
-        record.update(status="cancelled", error="Run cancelled; sandbox stopped.")
-        raise
-    except Exception as error:
-        record.update(
-            status="failed", error=_safe_text(f"{type(error).__name__}: {error}", sandbox.env)[:2000]
-        )
-    finally:
-        sandbox.close()
-        record.setdefault("resources", sandbox.resource_usage())
-        record["usage"] = usage.report()
-        record["budget"] = budget.report() if budget else None
-        record["latency_s"] = round(time.monotonic() - started, 3)
-        record["completion_recovery_attempts"] = int(state.get("completion_repair_attempted", False))
-        record["messages"] = [m.model_dump(mode="json") for m in state.get("messages", [])]
-        (output / "run.json").write_text(json.dumps(record, indent=2, default=str))
+                    if result.exit_code:
+                        raise ValueError(f"Final rendering failed: {result.stderr[:1000]}")
+                    publisher.export_artifacts(output / "artifacts")
+                    record["render_resources"] = publisher.resource_usage()
+                record["artifacts"] = verify_bundle(output / "artifacts" / "report")
+                from backintel.presentation.dashboard import generate_dashboard_async
+
+                record["dashboard"] = await generate_dashboard_async(
+                    rendered["spec"], output / "dashboard", deadline=started + timeout_s
+                )
+                if dashboard_reviewer is not None:
+                    from backintel.presentation.review import review_dashboard_async
+
+                    try:
+                        record["dashboard_review"] = await review_dashboard_async(
+                            output / "dashboard",
+                            output / "dashboard-review",
+                            brief=brief.model_dump_json(),
+                            reviewer=dashboard_reviewer,
+                            reviser=model,
+                            reviewer_id=dashboard_reviewer_id,
+                            reviser_id=model_id,
+                            timeout_s=timeout_s - (time.monotonic() - started),
+                        )
+                    except Exception as error:
+                        # Optional presentation assessment is separate from analytical completion.
+                        record["dashboard_review"] = {
+                            "status": "timed_out" if isinstance(error, TimeoutError) else "review_error",
+                            "ready": False,
+                            "selected": None,
+                            "error_type": type(error).__name__,
+                            "error": "Dashboard review unavailable; analytical delivery remains complete.",
+                        }
+                    record["dashboard"]["ready"] = record["dashboard_review"]["ready"]
+                    record["dashboard"]["reviewed_path"] = record["dashboard_review"]["selected"]
+                record["status"] = "completed"
+        except asyncio.CancelledError:
+            record.update(status="cancelled", error="Run cancelled; sandbox stopped.")
+            raise
+        except Exception as error:
+            record.update(
+                status="failed", error=_safe_text(f"{type(error).__name__}: {error}", sandbox.env)[:2000]
+            )
+        finally:
+            sandbox.close()
+            record.setdefault("resources", sandbox.resource_usage())
+            record["usage"] = usage.report()
+            record["budget"] = budget.report() if budget else None
+            record["latency_s"] = round(time.monotonic() - started, 3)
+            record["completion_recovery_attempts"] = int(state.get("completion_repair_attempted", False))
+            record["messages"] = [m.model_dump(mode="json") for m in state.get("messages", [])]
+            try:
+                if record["status"] != "cancelled":
+                    record["trace"] = await trace_link_async(root)
+            except asyncio.CancelledError:
+                record.update(status="cancelled", error="Run cancelled; sandbox stopped.")
+                raise
+            finally:
+                if record["status"] == "cancelled":
+                    record["trace"] = cancelled_trace_link(root)
+                root.end(outputs={"status": record["status"], "backintel_run_id": run_id})
+                (output / "run.json").write_text(json.dumps(record, indent=2, default=str))
     return record
