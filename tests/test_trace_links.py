@@ -90,7 +90,7 @@ def test_analysis_links_root_and_keeps_business_files_trace_free(root, fake_anal
         "scripted": True,
         "billing_mode": "api",
     }
-    assert record["trace"] == {"trace_id": trace_id, "project": "offline", "url": URL, "status": "available"}
+    assert record["trace"] == {"trace_id": trace_id, "project": "offline", "url": URL, "status": "linked"}
     assert record["status"] == "completed", record.get("error")
     root.end.assert_called_once_with(outputs={"status": "completed", "backintel_run_id": record["run_id"]})
     for folder in ["artifacts", "dashboard"]:
@@ -127,7 +127,8 @@ def test_cancelled_analysis_records_id_without_lookup(root, fake_analysis, tmp_p
         "trace_id": str(root.id),
         "project": "offline",
         "url": None,
-        "status": "cancelled",
+        "status": "url_unavailable",
+        "error_type": "cancelled",
     }
     root.get_url.assert_not_called()
 
@@ -166,6 +167,6 @@ def test_standalone_dashboard_review_returns_root_link(root, monkeypatch, tmp_pa
         "trace_id": str(root.id),
         "project": "offline",
         "url": URL,
-        "status": "available",
+        "status": "linked",
     }
     root.end.assert_called_once_with(outputs={"status": "passed"})
